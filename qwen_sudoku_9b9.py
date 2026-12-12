@@ -4,7 +4,8 @@ import argparse
 import csv
 import json
 import re
-from collections import Counter
+import sys
+from collections import Counter, defaultdict
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
@@ -35,10 +36,15 @@ CANDIDATE_FORMAT = (
     "The digits after the colon are the allowed digits for that cell, separated by commas."
 )
 
-ACTIONS = (
+NAKED_SINGLE_ACTION = (
     "Read the candidate lists for the empty cells. Find a cell whose list "
     "contains exactly one digit. Return [row, column, digit] for that cell. "
-    "If every empty cell has zero or multiple candidates, return null.",
+    "If every empty cell has zero or multiple candidates, return null."
+)
+
+# The template benchmark still uses the lookup-based prompts.
+ACTIONS = (
+    NAKED_SINGLE_ACTION,
 
     "Use the row lookup. Find a row and digit whose list contains exactly one column. "
     "Return [row, that column, digit]. If every row entry has zero or multiple columns, return null.",
@@ -48,6 +54,16 @@ ACTIONS = (
 
     "Use the column lookup. Find a column and digit whose list contains exactly one row. "
     "Return [that row, column, digit]. If every column entry has zero or multiple rows, return null.",
+)
+
+CELL_CANDIDATE_ACTIONS = (
+    NAKED_SINGLE_ACTION,
+    *(
+        f"Read the candidate lists for the empty cells in each {unit}. "
+        f"Find a digit that appears in exactly one cell's candidate list within some {unit}. "
+        "Return [row, column, digit] for that cell and digit. If none exists, return null."
+        for unit in ("row", "3x3 box", "column")
+    ),
 )
 
 NAKED_EXAMPLE = (
@@ -60,12 +76,16 @@ HIDDEN_EXAMPLE = (
     "and digit 9 can go in cells B and C. Choose digit 6 for cell A because its lookup entry "
     "contains one location. The entries for digits 2 and 9 each contain two locations."
 )
+HIDDEN_CELL_EXAMPLE = (
+    "Example: in one row, column, or box, the empty cells are A with candidates [2, 6], "
+    "B with [2, 9], and C with [9]. Among those cells, only A lists digit 6, so place 6 in A."
+)
 
 # In the two baselines, None selects the same generic prompt every time.
 METHOD_ACTIONS = {
     "greedy": (None,),
-    "tot": (None,) * len(ACTIONS),
-    "state": ACTIONS,
+    "tot": (None,) * len(CELL_CANDIDATE_ACTIONS),
+    "state": CELL_CANDIDATE_ACTIONS,
 }
 
 # Fixed pilot set. Every puzzle has a unique solution and can be solved
@@ -213,7 +233,7 @@ class TracedRound:
 
 def add_dataset_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--dataset", type=Path,
-                        help="CSV of starting boards and solutions (default: built-in pilot puzzles).")
+                        help="CSV of starting boards and solutions, with an optional missing-cell count.")
     parser.add_argument("--puzzle-column", help="CSV header for starting boards.")
     parser.add_argument("--solution-column", help="CSV header for solutions.")
     parser.add_argument("--limit", type=int, help="Run only the first N puzzles (default: all).")
@@ -240,6 +260,10 @@ def parse_csv_board(value: str | None, *, allow_blanks: bool) -> Board:
         expected = "81 cells (digits 1–9, with . or 0 for blanks)" if allow_blanks else "81 digits from 1–9"
         raise ValueError(f"expected {expected}")
     return tuple(digits[start:start + 9].replace("0", ".") for start in range(0, 81, 9))
+
+
+def count_blanks(board: Board) -> int:
+    return sum(row.count(".") for row in board)
 
 
 def load_csv_puzzles(
@@ -281,6 +305,19 @@ def load_csv_puzzles(
                     raise ValueError("solution conflicts with a starting clue")
             except ValueError as error:
                 raise ValueError(f"line {reader.line_num}: {error}") from error
+            reported_missing = record.get("missing")
+            if reported_missing is not None:
+                counted_missing = count_blanks(board)
+                try:
+                    reported_count = int(reported_missing)
+                except ValueError:
+                    reported_count = None
+                if reported_count != counted_missing:
+                    print(
+                        f"Warning: {path} line {reader.line_num}: missing={reported_missing!r}. "
+                        f"Using {counted_missing} blank cells from the starting board.",
+                        file=sys.stderr, flush=True,
+                    )
             boards.append(board)
             solutions.append(solved)
     if not boards:
@@ -391,8 +428,10 @@ def labeled_board_grid(board: Board) -> str:
     return "\n".join(lines)
 
 
-def format_board_context(board: Board, candidates: Candidates) -> str:
-    """Show the board and the same legal moves indexed by cell, row, column, and box."""
+def format_board_context(
+    board: Board, candidates: Candidates, *, include_unit_lookups: bool = True
+) -> str:
+    """Show the board and per-cell candidates, optionally with the benchmark's lookups."""
     lines = [
         "The entry where row r4 meets column c7 is cell r4c7. A dot is empty. "
         "Dividers mark the 3x3 boxes.",
@@ -404,6 +443,8 @@ def format_board_context(board: Board, candidates: Candidates) -> str:
     for (row, column), digits in sorted(candidates.items()):
         values = ", ".join(map(str, digits)) or "none"
         lines.append(f"r{row}c{column}: {values}")
+    if not include_unit_lookups:
+        return "\n".join(lines)
     lines.extend((
         "",
         "In each lookup, d=[...] lists the legal empty locations for digit d. "
@@ -433,12 +474,13 @@ def make_prompt(
     *,
     guess: bool = False,
     worked_examples: bool = False,
+    include_unit_lookups: bool = True,
 ) -> str:
-    strategy = (
-        "Find a forced placement using the cell candidates or any location lookup."
-        if action is None
-        else f"Use this deduction to find a forced placement: {action}"
-    )
+    if action is None:
+        strategy = "Find a forced placement using the cell candidates"
+        strategy += " or any location lookup." if include_unit_lookups else "."
+    else:
+        strategy = f"Use this deduction to find a forced placement: {action}"
     null_instruction = (
         "If you cannot find a forced placement with the requested approach, return JSON null instead."
     )
@@ -459,10 +501,12 @@ def make_prompt(
         "Use the row and column from the cell label and put the digit third.\n"
         f"{null_instruction}\n"
         "Do not include an explanation or Markdown.\n\n"
-        f"{format_board_context(board, candidates)}"
+        f"{format_board_context(board, candidates, include_unit_lookups=include_unit_lookups)}"
     )
     if worked_examples and action is not None and not guess:
-        example = NAKED_EXAMPLE if action == ACTIONS[0] else HIDDEN_EXAMPLE
+        example = NAKED_EXAMPLE
+        if action != NAKED_SINGLE_ACTION:
+            example = HIDDEN_EXAMPLE if include_unit_lookups else HIDDEN_CELL_EXAMPLE
         return f"{example}\n\nActual puzzle:\n{prompt}"
     return prompt
 
@@ -555,7 +599,9 @@ def solve_puzzle(
         for parent in frontier[:parents_to_expand]:
             candidates = candidate_cells(parent)
             for action in actions:
-                prompt = make_prompt(parent, candidates, action, worked_examples=worked_examples)
+                prompt = make_prompt(
+                    parent, candidates, action, worked_examples=worked_examples, include_unit_lookups=False,
+                )
                 response = generate(prompt)
                 proposals += 1
                 if trace is not None:
@@ -583,7 +629,7 @@ def solve_puzzle(
                     break
 
                 candidates = candidate_cells(parent)
-                response = generate(make_prompt(parent, candidates, None, guess=True))
+                response = generate(make_prompt(parent, candidates, None, guess=True, include_unit_lookups=False))
                 proposals += 1
                 fallback_proposals += 1
                 if trace is not None:
@@ -721,6 +767,14 @@ def print_trace_round(layer: TracedRound, solution: Board) -> None:
         print(f"      {action} | {reply.response!r} -> {classify_reply(reply, solution)}")
 
 
+def missing_cell_summary(missing: int, outcomes: Counter[str]) -> str:
+    solved, finished = outcomes["solved"], outcomes.total()
+    return (
+        f"{missing:2d} missing cells | {solved}/{finished} solved ({solved / finished:.1%}) | "
+        f"{outcomes['stalled']} stalled | {outcomes['proposal budget']} budget reached"
+    )
+
+
 def run_benchmark(
     puzzles: tuple[Board, ...],
     solve: Callable[[Board, int], SearchResult],
@@ -728,21 +782,24 @@ def run_benchmark(
     report_guesses: bool = False,
 ) -> None:
     statuses: Counter[str] = Counter()
+    by_missing: dict[int, Counter[str]] = defaultdict(Counter)
     proposals = 0
     duplicates = 0
     fallback_proposals = 0
     fallback_placements = 0
     fallback_rounds_rescued = 0
     for index, board in enumerate(puzzles):
-        print(f"Puzzle {index + 1:02d}  {' / '.join(board)}", flush=True)
+        missing = count_blanks(board)
+        print(f"Puzzle {index + 1:02d}  {' / '.join(board)} | {missing} missing cells", flush=True)
         result = solve(board, index)
         statuses[result.status] += 1
+        by_missing[missing][result.status] += 1
         proposals += result.proposals
         duplicates += result.duplicate_children
         fallback_proposals += result.fallback_proposals
         fallback_placements += result.fallback_placements
         fallback_rounds_rescued += result.fallback_rounds_rescued
-        remaining = sum(row.count(".") for row in result.board)
+        remaining = count_blanks(result.board)
         print(
             f"  {result.status.upper()} | {result.proposals} proposals | "
             f"{result.duplicate_children} duplicate children | {remaining} blanks left",
@@ -757,6 +814,7 @@ def run_benchmark(
                 f"Rounds rescued: {result.fallback_rounds_rescued}",
                 flush=True,
             )
+        print(f"  Missing-cell progress | {missing_cell_summary(missing, by_missing[missing])}", flush=True)
 
     print(f"\nFull puzzles solved: {statuses['solved']}/{len(puzzles)}")
     print(f"Stalled: {statuses['stalled']} | Budget reached: {statuses['proposal budget']}")
@@ -766,6 +824,9 @@ def run_benchmark(
             f"Total fallback proposals: {fallback_proposals} | "
             f"Accepted: {fallback_placements} | Rounds rescued: {fallback_rounds_rescued}"
         )
+    print("\nSolve rate by starting missing cells:")
+    for missing, outcomes in sorted(by_missing.items()):
+        print(f"  {missing_cell_summary(missing, outcomes)}")
 
 
 def main() -> None:
@@ -807,13 +868,13 @@ def main() -> None:
     parser.add_argument(
         "--worked-examples",
         action="store_true",
-        help="Prepend the benchmark's worked examples to the STATe action prompts.",
+        help="Prepend worked examples to STATe's candidate-based action prompts.",
     )
     args = parser.parse_args()
 
     actions = METHOD_ACTIONS[args.method]
     do_sample = args.method != "greedy"
-    beam_width = 5 if do_sample else 1
+    beam_width = 3 if do_sample else 1
     boards, solutions = select_puzzles(args, parser)
     if not 0 <= args.seed <= (2**32 - len(boards)):
         parser.error("--seed must allow one unsigned 32-bit seed per puzzle")
@@ -899,8 +960,8 @@ def main() -> None:
     if args.guess_fallback:
         print("Conditional legal-move prompt enabled (Qwen proposals only).", flush=True)
     if args.method == "state" and args.worked_examples:
-        print("STATe action prompts use the benchmark's worked-example wording.", flush=True)
-    print("Prompts include cell candidates and legal-location lookups for rows, columns, and boxes.", flush=True)
+        print("STATe action prompts include worked examples using cell candidate lists.", flush=True)
+    print("Prompts include the board and per-cell candidate lists.", flush=True)
     with torch.inference_mode():
         run_benchmark(boards, solve, report_guesses=args.guess_fallback)
 
